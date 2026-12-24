@@ -3,19 +3,19 @@
 A Windows desktop password manager built with Python and Tkinter.
 
 This review proposes changes to the original prototype for a first-stage,
-single-owner vault. Password records are stored in an encrypted local `.vault`
+single-owner vault. PRIVATE records are stored in an encrypted local `.vault`
 file protected by a master password. The master password is never saved by the
 application.
 
 ## What this stage supports
 
-- Password Book, Mobile Devices, Computers, and Admin tabs
+- Dashboard, Password Book, Mobile Devices, Computers, Admin, Reminders and Settings tabs
 - Add, update, delete, search, and 90-day update reminders
 - Employee activation/deactivation controls in **Settings** with employee-name search
 - Passwords masked in the table and form until the owner chooses **Show**
 - Employee Name autocomplete/dropdown suggestions while typing in tab forms
 - Password generation using Python's cryptographically secure `secrets` module
-- Word-list source selection: if `json_files/` exists, use `json_files/word_list.json`; otherwise use `word_list.json`
+- PRIVATE word-list source: if `json_files/` exists, use `json_files/word_list.json`; otherwise use `data/word_list.json`. PUBLIC uses only the bundled `data/word_list.json`.
 - Settings option to enable/disable high-security word-list validation rules
 - Encrypted per-category and full-vault backups using AES-256-GCM and scrypt
 - Encrypted backup imports can use the backup's own master password when it
@@ -104,7 +104,39 @@ python password_manager.py
 ```
 
 The first run asks the owner to create a master password. Later runs ask to
-unlock the existing vault.
+unlock the existing vault. Every launch starts in **PRIVATE**. You do not
+need to add any records to try the examples.
+
+### Trying the PUBLIC examples
+
+1. After unlock, click **Open PUBLIC examples** and confirm. Switching
+   discards unsaved form and settings changes. The orange banner, title
+   and status identify PUBLIC; the green banner identifies PRIVATE.
+2. The Dashboard counts accounts for active employees and overdue updates.
+   Open **Password Book** and search for `Orbit`, or use **Ctrl+Tab** to
+   explore the other categories. Select a row to edit it. **Show** reveals
+   the password in the form, not the table.
+3. In **Settings**, choose an installed Tk theme and click **Save Settings**.
+   Theme, generator and reminder preferences are separate in each mode.
+4. Stop screen sharing before clicking **Return to PRIVATE**. Enter your
+   master password again. Cancelling or entering the wrong password keeps
+   PUBLIC open. Close the app with **File > Exit**.
+
+**PUBLIC is local plaintext, not an upload or a sanitized copy of your vault.**
+Never enter real credentials or personal details. The five fictional records
+in [the demo seed](data/password_manager_public.json) include all four
+categories. Changes are saved to `data/password_manager_public.local.json`,
+not the seed. Close all instances and remove only that local copy to reset
+the examples. PUBLIC settings use `data/public_config.json`; PRIVATE uses
+`json_files/private_config.json` or built-in defaults. The previous
+root-level `public_config.json` is no longer a fallback for PRIVATE.
+Keep local files out of commits and review any changes to the published seed.
+
+Website launching, imports, restore, backups and template exports are
+unavailable in PUBLIC. In PRIVATE, use the account toolbars for category
+transfers or **File** / **Reminders** for all categories. Backups remain
+encrypted; there is no plaintext credential export. **Help > Getting started**
+summarizes these controls.
 
 ## Testing
 
@@ -120,10 +152,11 @@ python -m pytest -q --override-ini addopts= --confcutdir=.
 ```text
 password_manager.py                 # Tkinter UI and encrypted-vault CRUD
 password_generator.py               # secure password generation
+data/password_manager_public.json   # fictional, publishable seed only
 vault_crypto.py                     # scrypt + AES-GCM vault envelope
 tests/                              # focused security and behavior tests
 sql_functions/                      # retained source reference; not used in Stage 1
-word_list.json                      # public word list for generation
+data/word_list.json                 # public word list for generation
 requirements.txt
 ```
 

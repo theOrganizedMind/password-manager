@@ -43,6 +43,28 @@ def test_update_password_settings_accepts_off_for_reminders(tmp_path, monkeypatc
     assert saved["reminder_days"] == "off"
 
 
+def test_public_settings_never_become_private_defaults(tmp_path, monkeypatch):
+    _isolated_config(monkeypatch, tmp_path)
+    password_generator.update_password_settings(
+        {"theme": "alt", "reminder_days": "off", "letters_count": 24}, public=True
+    )
+    assert password_generator.get_password_settings()["theme"] == "clam"
+    assert len(password_generator.generate_password()) == 15
+    password_generator.update_password_settings({"theme": "default", "reminder_days": 30})
+    public = password_generator.get_password_settings(public=True)
+    assert public["theme"] == "alt" and public["reminder_days"] == "off"
+    assert len(password_generator.generate_password(public=True)) == 27
+
+
+def test_bad_demo_config_does_not_fall_back_to_private(tmp_path, monkeypatch):
+    _isolated_config(monkeypatch, tmp_path)
+    password_generator.update_password_settings({"letters_count": 20})
+    (tmp_path / "public_config.json").write_text("{", encoding="utf-8")
+    with pytest.raises(ValueError):
+        password_generator.get_password_settings(public=True)
+    assert password_generator.get_password_settings()["letters_count"] == 20
+
+
 def test_one_letter_scrambled_setting_is_rejected_before_save(tmp_path, monkeypatch):
     _isolated_config(monkeypatch, tmp_path)
 

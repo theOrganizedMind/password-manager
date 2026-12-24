@@ -14,8 +14,15 @@ password_data.json
 public_config.json
 password_data.vault
 .password-vault-initialized
+NOTEBOOK_LAYOUT_README.md
 
 # Project Data Files
+/data/*
+!/data/password_manager_public.json
+*.vault
+*.vault.lock
+private_config.json
+!/data/word_list.json
 
 # Project-wide
 .DS_Store

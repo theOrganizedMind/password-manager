@@ -92,13 +92,100 @@ EXPORT_HEADERS = {
 class PasswordManagerApp:
     """Main application controller for GUI interactions and user workflows."""
 
+    public = False
+    status = None
+
     def __init__(self, root, master_password):
         """Initialize the root window, storage backend, and user interface."""
         self.root = root
-        self.root.title("Password Manager")
-        self.root.geometry("1320x760")
-        self.root.minsize(1180, 680)
-        self.storage = StorageManager(master_password)
+        storage = StorageManager(master_password)
+        self.root.geometry("1280x800")
+        self.root.minsize(940, 650)
+        self.style = ttk.Style(root)
+        self.root.report_callback_exception = self._callback_error
+        outer = ttk.Frame(root, padding=8)
+        outer.pack(fill="both", expand=True)
+        header = ttk.Frame(outer)
+        header.pack(fill="x", pady=(0, 6))
+        self.switch = ttk.Button(header, command=self.switch_mode)
+        self.switch.pack(side="right", padx=6)
+        self.banner = tk.Label(header, anchor="w", font="TkHeadingFont", fg="white", padx=12, pady=8)
+        self.banner.pack(side="left", fill="x", expand=True)
+        self.status = tk.StringVar(master=root)
+        ttk.Label(outer, textvariable=self.status, padding=5).pack(side="bottom", fill="x")
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.pack(fill="both", expand=True)
+        self.notebook.enable_traversal()
+        self._open_workspace(storage, False, self._theme(False))
+        self.check_password_reminders()
+
+    def _callback_error(self, _kind, exc, _traceback):
+        self.handle_ui_exception("Action Failed", "Check the active data and settings, then retry.", "callback", exc)
+
+    def _theme(self, public):
+        settings = password_generator.get_password_settings(public=True) if public else password_generator.get_password_settings()
+        theme = settings.get("theme", "clam")
+        if not isinstance(theme, str) or theme not in self.style.theme_names():
+            raise ValueError("Unavailable theme.")
+        return theme
+
+    def switch_mode(self):
+        public = not self.public
+        warning = (
+            "PUBLIC edits are plaintext and shareable. Enter fictional information only."
+            if public else "Stop screen sharing before unlocking PRIVATE."
+        )
+        if not messagebox.askyesno(
+            "Open PUBLIC examples" if public else "Return to PRIVATE",
+            warning + "\nUnsaved form and settings changes will be discarded. Continue?",
+            default=messagebox.NO, parent=self.root,
+        ):
+            return
+        try:
+            if public:
+                storage = PublicStorage()
+            else:
+                password = simpledialog.askstring(
+                    "Unlock Vault", "Enter your master password:", show="*", parent=self.root
+                )
+                if password is None:
+                    return
+                if len(password) < 12 or not os.path.isfile(os.path.join(BASE_DIR, "json_files", "password_data.vault")):
+                    raise VaultCryptoError("Private vault unavailable.")
+                storage = StorageManager(password)
+            theme = self._theme(public)
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError, tk.TclError) as exc:
+            self.handle_ui_exception(
+                "Switch Failed", "Check the destination data, settings, installed theme and unlock password. "
+                "The current workspace is unchanged.", "switch", exc,
+            )
+            return
+        self.root.withdraw()
+        try:
+            self._open_workspace(storage, public, theme)
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError, tk.TclError) as exc:
+            self.handle_ui_exception("Workspace Locked", "Unable to display the workspace. Reopen the app.", "open", exc)
+            self.root.destroy()
+            return
+        self.root.deiconify()
+
+    def _open_workspace(self, storage, public, theme):
+        if hasattr(self, "tabs"):
+            for key in self.tabs:
+                self.clear_fields(key)
+            self.clear_settings_employee_field()
+            self.settings_preview_var.set("")
+            self.refresh_employee_autocomplete_values()
+        for page in self.notebook.winfo_children():
+            page.destroy()
+        self.storage = storage
+        self.public = public
+        self.mode = "PUBLIC" if public else "PRIVATE"
+        self.style.theme_use(theme)
+        self.root.title(f"Password Manager - {self.mode}")
+        self.switch.configure(text="Return to PRIVATE" if public else "Open PUBLIC examples")
+        self._update_banner()
+        self.status.set(f"{self.mode} | Ready")
         self.tabs = {}
         self.reminder_tree = None
         self.settings_vars = {}
@@ -110,31 +197,79 @@ class PasswordManagerApp:
         self.build_ui()
         self.load_all_tabs()
         self.refresh_reminder_tab()
-        self.check_password_reminders()
+        self.notebook.select(self.dashboard)
+
+    def _update_banner(self):
+        purpose = "Fictional examples only" if self.public else "Encrypted local vault"
+        config = password_generator.PUBLIC_CONFIG_PATH if self.public else password_generator.PRIVATE_CONFIG_PATH
+        self.banner.configure(
+            bg="#934000" if self.public else "#165549",
+            text=f"{self.mode} | {purpose}   Data: {os.path.basename(self.storage.json_store_path)}"
+                 f"   Settings: {os.path.basename(config)}",
+        )
+
+    def _saved(self):
+        if self.status is not None:
+            self._update_banner()
+            self.status.set(f"{self.mode} | Last saved: {datetime.now():%Y-%m-%d %H:%M:%S}")
 
     def handle_ui_exception(self, title, user_message, action, exc):
         """Log the failed action without exception content; show a generic error."""
-        LOGGER.error("ui_error action=%s backend=encrypted_local_vault", action)
+        LOGGER.error("ui_error action=%s", action)
+        if self.status is not None:
+            self.status.set(f"{self.mode} | {user_message}")
         messagebox.showerror(title, user_message)
 
     def build_ui(self):
         """Build notebook tabs for accounts and reminders."""
-        self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=10, pady=10)
+        if hasattr(self, "menu"):
+            self.menu.destroy()
+        self.menu = tk.Menu(self.root)
+        files = tk.Menu(self.menu, tearoff=False)
+        self.menu.add_cascade(label="File", menu=files)
+        for label, action in (
+            ("Import All...", self.import_all_records),
+            ("Export All (encrypted backup)...", self.export_all_records),
+            ("Template All...", self.export_all_template_records),
+        ):
+            files.add_command(label=label, command=action, state="disabled" if self.public else "normal")
+        files.add_separator()
+        files.add_command(label="Exit", command=self.root.destroy)
+        help_menu = tk.Menu(self.menu, tearoff=False)
+        self.menu.add_cascade(label="Help", menu=help_menu)
+        help_menu.add_command(label="Getting started", command=lambda: messagebox.showinfo(
+            "Getting started", "Choose an account tab to search or add records. Ctrl+Tab changes tabs.\n"
+            "PRIVATE backups are encrypted. PUBLIC saves plaintext examples locally. Use fictional data only."
+        ))
+        self.root.configure(menu=self.menu)
 
-        self.tab_password_book = ttk.Frame(self.notebook)
-        self.tab_mobile_book = ttk.Frame(self.notebook)
-        self.tab_computer_book = ttk.Frame(self.notebook)
-        self.tab_admin = ttk.Frame(self.notebook)
-        self.tab_reminders = ttk.Frame(self.notebook)
-        self.tab_settings = ttk.Frame(self.notebook)
+        def page(name):
+            frame = ttk.Frame(self.notebook, padding=8)
+            self.notebook.add(frame, text=name)
+            return frame
 
-        self.notebook.add(self.tab_password_book, text="📕Password Book")
-        self.notebook.add(self.tab_mobile_book, text="📞Mobile Devices")
-        self.notebook.add(self.tab_computer_book, text="💻Computers")
-        self.notebook.add(self.tab_admin, text="🙍Admin")
-        self.notebook.add(self.tab_reminders, text="🗓️Reminders")
-        self.notebook.add(self.tab_settings, text="⚙️Settings")
+        self.dashboard = page("Dashboard")
+        self.tab_password_book = page("Password Book")
+        self.tab_mobile_book = page("Mobile Devices")
+        self.tab_computer_book = page("Computers")
+        self.tab_admin = page("Admin")
+        self.tab_reminders = page("Reminders")
+        self.tab_settings = page("Settings")
+        toolbar = ttk.Frame(self.dashboard)
+        toolbar.pack(fill="x", pady=6)
+        ttk.Label(toolbar, text="Active employee accounts", font="TkHeadingFont").pack(side="left")
+        ttk.Button(toolbar, text="Refresh", command=self.refresh_reminder_tab).pack(side="right")
+        grid = ttk.Frame(self.dashboard)
+        grid.pack(fill="both", expand=True)
+        self.counts = {}
+        for index, (key, label) in enumerate({**CATEGORY_LABELS, "due": "Updates due"}.items()):
+            row, col = divmod(index, 2)
+            grid.columnconfigure(col, weight=1, uniform="cards")
+            grid.rowconfigure(row, weight=1)
+            card = ttk.LabelFrame(grid, text=label, padding=8)
+            card.grid(row=row, column=col, columnspan=2 if key == "due" else 1, sticky="nsew", padx=4, pady=4)
+            self.counts[key] = tk.StringVar()
+            ttk.Label(card, textvariable=self.counts[key], anchor="center", font="TkHeadingFont").pack(fill="both", expand=True)
 
         self.build_tab(self.tab_password_book, "password_book", "Password Book")
         self.build_tab(self.tab_mobile_book, "mobile_devices", "Mobile Devices")
@@ -252,29 +387,27 @@ class PasswordManagerApp:
         ttk.Button(button_frame, text="Delete", command=lambda key=category_key: self.delete_record(key)).pack(side="left", padx=4)
         ttk.Button(button_frame, text="Search", command=lambda key=category_key: self.search_records(key)).pack(side="left", padx=4)
         ttk.Button(button_frame, text="Clear", command=lambda key=category_key: self.clear_fields(key)).pack(side="left", padx=4)
-        ttk.Button(button_frame, text="Open Website", command=lambda key=category_key: self.open_website(key)).pack(side="left", padx=4)
+        ttk.Button(button_frame, text="Open Website", state="disabled" if self.public else "normal",
+                   command=lambda key=category_key: self.open_website(key)).pack(side="left", padx=4)
         ttk.Button(
             button_frame,
             text="Generate Password",
             command=lambda key=category_key: self.generate_and_fill_password(key),
         ).pack(side="left", padx=4)
-        ttk.Button(button_frame, text="Import", command=lambda key=category_key: self.import_records(key)).pack(side="left", padx=4)
-        ttk.Button(button_frame, text="Export", command=lambda key=category_key: self.export_records(key)).pack(side="left", padx=4)
-        ttk.Button(
-            button_frame,
-            text="Template Export",
-            command=lambda key=category_key: self.export_template_records(key),
-        ).pack(side="left", padx=4)
-
-        storage_type = "Encrypted local vault"
-        ttk.Label(button_frame, text=f"{category_label} | Storage: {storage_type}").pack(side="right", padx=4)
+        if not self.public:
+            transfers = ttk.Frame(container)
+            transfers.pack(fill="x", pady=(0, 6))
+            for label, action in (("Import", self.import_records), ("Export", self.export_records),
+                                  ("Template Export", self.export_template_records)):
+                ttk.Button(transfers, text=label, command=lambda fn=action: fn(category_key)).pack(side="left", padx=4)
+            ttk.Label(transfers, text=f"{category_label} | Encrypted backups only").pack(side="right")
 
         columns = ["employee_name", "account_name", "username"]
         if category_key == "mobile_devices":
             columns.append("phone_number")
         columns.extend(["website_url", "account_password", "notes"])
         columns = tuple(columns)
-        tree = ttk.Treeview(container, columns=columns, show="headings", height=16)
+        tree = ttk.Treeview(container, columns=columns, show="headings", selectmode="browse", height=16)
         tree.heading("employee_name", text="Employee Name")
         tree.heading("account_name", text="Account Name")
         tree.heading("username", text="Username")
@@ -293,11 +426,7 @@ class PasswordManagerApp:
         tree.column("account_password", width=170, anchor="w")
         tree.column("notes", width=300, anchor="w")
 
-        y_scroll = ttk.Scrollbar(container, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=y_scroll.set)
-
-        tree.pack(side="left", fill="both", expand=True)
-        y_scroll.pack(side="right", fill="y")
+        self._pack_table(container, tree)
 
         tree.bind("<<TreeviewSelect>>", lambda _event, key=category_key: self.on_tree_select(key))
 
@@ -317,6 +446,15 @@ class PasswordManagerApp:
             "selected_snapshot": None,
         }
 
+    @staticmethod
+    def _pack_table(container, tree):
+        x_scroll = ttk.Scrollbar(container, orient="horizontal", command=tree.xview)
+        y_scroll = ttk.Scrollbar(container, orient="vertical", command=tree.yview)
+        tree.configure(xscrollcommand=x_scroll.set, yscrollcommand=y_scroll.set)
+        x_scroll.pack(side="bottom", fill="x")
+        y_scroll.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+
     def build_reminder_tab(self, parent):
         """Create the dedicated reminder tab listing exact overdue records."""
         container = ttk.Frame(parent, padding=10)
@@ -328,12 +466,13 @@ class PasswordManagerApp:
         ttk.Label(
             top_bar,
             textvariable=self.reminder_description_var,
-        ).pack(side="left", padx=4)
+        ).pack(fill="x", padx=4, pady=4)
 
         ttk.Button(top_bar, text="Refresh", command=self.refresh_reminder_tab).pack(side="right", padx=4)
-        ttk.Button(top_bar, text="Export All", command=self.export_all_records).pack(side="right", padx=4)
-        ttk.Button(top_bar, text="Import All", command=self.import_all_records).pack(side="right", padx=4)
-        ttk.Button(top_bar, text="Template All", command=self.export_all_template_records).pack(side="right", padx=4)
+        if not self.public:
+            ttk.Button(top_bar, text="Export All", command=self.export_all_records).pack(side="right", padx=4)
+            ttk.Button(top_bar, text="Import All", command=self.import_all_records).pack(side="right", padx=4)
+            ttk.Button(top_bar, text="Template All", command=self.export_all_template_records).pack(side="right", padx=4)
 
         columns = ("category", "employee_name", "account_name", "username", "updated_at", "days_since_update")
         self.reminder_tree = ttk.Treeview(container, columns=columns, show="headings", height=20)
@@ -351,11 +490,7 @@ class PasswordManagerApp:
         self.reminder_tree.column("updated_at", width=230, anchor="w")
         self.reminder_tree.column("days_since_update", width=180, anchor="center")
 
-        y_scroll = ttk.Scrollbar(container, orient="vertical", command=self.reminder_tree.yview)
-        self.reminder_tree.configure(yscrollcommand=y_scroll.set)
-
-        self.reminder_tree.pack(side="left", fill="both", expand=True)
-        y_scroll.pack(side="right", fill="y")
+        self._pack_table(container, self.reminder_tree)
 
     def load_all_tabs(self):
         """Load records into all account tabs."""
@@ -404,6 +539,9 @@ class PasswordManagerApp:
 
         reminder_days = self.get_password_reminder_days()
         self._update_reminder_description(reminder_days)
+        for key, count in self.storage.active_counts().items():
+            self.counts[key].set(str(count))
+        self.counts["due"].set("Off")
         if reminder_days is None:
             return
 
@@ -424,6 +562,7 @@ class PasswordManagerApp:
                     record["days_since_update"],
                 ),
             )
+        self.counts["due"].set(str(len(self.reminder_tree.get_children())))
 
     def on_tree_select(self, category_key):
         """Mirror selected row values into the tab form fields."""
@@ -509,6 +648,9 @@ class PasswordManagerApp:
 
     def open_website(self, category_key):
         """Open the current Website URL value in the default browser."""
+        if self.public:
+            messagebox.showwarning("PUBLIC", "Opening websites is disabled for examples.")
+            return
         website_url = ""
         if "website_var" in self.tabs[category_key]:
             website_url = self.tabs[category_key]["website_var"].get().strip()
@@ -520,8 +662,13 @@ class PasswordManagerApp:
         if "//" not in candidate_url:
             candidate_url = f"https://{candidate_url}"
 
-        parsed = urlparse(candidate_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        try:
+            parsed = urlparse(candidate_url)
+            valid = (parsed.scheme in ("http", "https") and parsed.hostname and parsed.username is None
+                     and not re.search(r'[\s\x00-\x1f"\\]', website_url))
+        except ValueError:
+            valid = False
+        if not valid:
             messagebox.showwarning("Invalid URL", "Enter a valid website URL, such as example.com.")
             return
 
@@ -549,13 +696,14 @@ class PasswordManagerApp:
 
         try:
             self.storage.add_record(category_key, payload)
+            self._saved()
             self.load_tab_data(category_key)
             self.refresh_reminder_tab()
             self.refresh_employee_autocomplete_values()
             self.clear_fields(category_key)
             messagebox.showinfo("Added", "Record added successfully.")
-        except ValueError as exc:
-            messagebox.showwarning("Duplicate", str(exc))
+        except ValueError:
+            messagebox.showwarning("Add Failed", "Check for duplicate accounts and verify the active store.")
         except Exception as exc:
             self.handle_ui_exception(
                 "Error",
@@ -590,11 +738,12 @@ class PasswordManagerApp:
             self.refresh_reminder_tab()
             self.refresh_employee_autocomplete_values()
             self.clear_fields(category_key)
+            self._saved()
             messagebox.showinfo("Updated", "Record updated successfully.")
         except RecordConflictError:
             messagebox.showwarning("Record Changed", "This record changed in another window. Reload it before editing.")
-        except ValueError as exc:
-            messagebox.showwarning("Duplicate", str(exc))
+        except ValueError:
+            messagebox.showwarning("Update Failed", "Check for duplicate accounts and verify the active store.")
         except Exception as exc:
             self.handle_ui_exception(
                 "Error",
@@ -623,6 +772,7 @@ class PasswordManagerApp:
             self.refresh_reminder_tab()
             self.refresh_employee_autocomplete_values()
             self.clear_fields(category_key)
+            self._saved()
             messagebox.showinfo("Deleted", "Record deleted successfully.")
         except RecordConflictError:
             messagebox.showwarning("Record Changed", "This record changed in another window. Reload it before deleting.")
@@ -651,7 +801,7 @@ class PasswordManagerApp:
     def generate_and_fill_password(self, category_key):
         """Generate a password and pre-fill the password entry field."""
         try:
-            generated_password = password_generator.generate_password()
+            generated_password = self._generate_password()
         except (ValueError, FileNotFoundError):
             messagebox.showwarning("Generator Settings", GENERATOR_GUIDANCE)
             return
@@ -666,8 +816,20 @@ class PasswordManagerApp:
 
         self.tabs[category_key]["password_var"].set(generated_password)
 
+    def _generate_password(self):
+        if self.public:
+            return password_generator.generate_password(public=True)
+        return password_generator.generate_password()
+
+    def _private_only(self):
+        if self.public:
+            messagebox.showwarning("PRIVATE only", "Imports, backups and templates are disabled in PUBLIC.")
+        return not self.public
+
     def import_records(self, category_key):
         """Import records into one category from an encrypted vault backup or tabular file."""
+        if not self._private_only():
+            return
         file_path = filedialog.askopenfilename(
             title="Import Password Data",
             filetypes=[
@@ -701,6 +863,8 @@ class PasswordManagerApp:
                             return
             else:
                 imported, skipped = self.storage.import_records_from_file(category_key, file_path)
+            if imported:
+                self._saved()
             self.load_tab_data(category_key)
             self.refresh_reminder_tab()
             self.refresh_employee_autocomplete_values()
@@ -733,6 +897,8 @@ class PasswordManagerApp:
 
     def export_records(self, category_key):
         """Export one category to an encrypted vault backup."""
+        if not self._private_only():
+            return
         default_name = f"{category_key}_backup_{datetime.now():%Y%m%d_%H%M%S}"
         file_path = filedialog.asksaveasfilename(
             title="Export Password Data",
@@ -762,6 +928,8 @@ class PasswordManagerApp:
 
     def export_template_records(self, category_key):
         """Export header-only CSV/XLSX template for one category."""
+        if not self._private_only():
+            return
         default_name = f"{category_key}_template"
         file_path = filedialog.asksaveasfilename(
             title="Export Category Template",
@@ -789,6 +957,8 @@ class PasswordManagerApp:
 
     def import_all_records(self):
         """Import all categories from an encrypted vault backup or tabular file."""
+        if not self._private_only():
+            return
         file_path = filedialog.askopenfilename(
             title="Import Full Backup",
             filetypes=[
@@ -822,6 +992,8 @@ class PasswordManagerApp:
                             return
             else:
                 summary = self.storage.import_all_records_from_file(file_path)
+            if any(summary.values()):
+                self._saved()
             self.load_all_tabs()
             self.refresh_reminder_tab()
             self.refresh_employee_autocomplete_values()
@@ -851,6 +1023,8 @@ class PasswordManagerApp:
 
     def export_all_records(self):
         """Export all categories to one encrypted vault backup."""
+        if not self._private_only():
+            return
         file_path = filedialog.asksaveasfilename(
             title="Export Full Backup",
             defaultextension=".vault",
@@ -879,6 +1053,8 @@ class PasswordManagerApp:
 
     def export_all_template_records(self):
         """Export header-only CSV/XLSX template for full multi-category imports."""
+        if not self._private_only():
+            return
         file_path = filedialog.asksaveasfilename(
             title="Export Full Template",
             defaultextension=".csv",
@@ -941,9 +1117,14 @@ class PasswordManagerApp:
             f"Passwords due for update ({reminder_days}+ days):\n" + "\n".join(summary_lines),
         )
 
+    def _settings(self):
+        if self.public:
+            return password_generator.get_password_settings(public=True)
+        return password_generator.get_password_settings()
+
     def get_password_reminder_days(self):
         """Return reminder threshold as days, or None when reminders are disabled."""
-        settings = password_generator.get_password_settings()
+        settings = self._settings()
         reminder_setting = settings.get("reminder_days", 90)
         if isinstance(reminder_setting, str) and reminder_setting.lower() == "off":
             return None
@@ -965,13 +1146,15 @@ class PasswordManagerApp:
 
     def build_settings_tab(self, parent):
         """Create settings controls for password generation behavior."""
-        container = ttk.Frame(parent, padding=12)
+        container = ttk.Frame(parent, padding=4)
         container.pack(fill="both", expand=True)
-
-        form = ttk.LabelFrame(container, text="⚙️ Settings", padding=12)
-        form.pack(fill="x", pady=(0, 10))
+        container.columnconfigure((0, 1), weight=1)
+        form = ttk.LabelFrame(container, text="Password generator and reminders", padding=8)
+        form.grid(row=0, column=0, rowspan=3, sticky="nsew", padx=(0, 8))
+        form.columnconfigure(1, weight=1)
 
         self.settings_vars = {
+            "theme": tk.StringVar(),
             "format": tk.StringVar(value="scrambled"),
             "word_count": tk.StringVar(value="2"),
             "numbers_count": tk.StringVar(value="2"),
@@ -1039,10 +1222,15 @@ class PasswordManagerApp:
             "- word_number_chunks: Word76Word64word23\n"
             "- scrambled: wd}o75(rrod$w8"
         )
-        ttk.Label(form, text=help_text, justify="left").grid(row=8, column=0, columnspan=2, sticky="w", padx=5, pady=(8, 0))
+        ttk.Label(form, text="Theme").grid(row=8, column=0, sticky="w", padx=5, pady=5)
+        ttk.Combobox(
+            form, textvariable=self.settings_vars["theme"], state="readonly",
+            values=self.style.theme_names(), width=28,
+        ).grid(row=8, column=1, sticky="ew", padx=5, pady=5)
+        ttk.Label(form, text=help_text, justify="left").grid(row=9, column=0, columnspan=2, sticky="w", padx=5, pady=(8, 0))
 
         employee_frame = ttk.LabelFrame(container, text="Employee Status", padding=12)
-        employee_frame.pack(fill="x", pady=(0, 10))
+        employee_frame.grid(row=0, column=1, sticky="new")
 
         ttk.Label(employee_frame, text="Employee Name").grid(row=0, column=0, sticky="w", padx=5, pady=5)
         self.settings_employee_combo = ttk.Combobox(
@@ -1076,16 +1264,16 @@ class PasswordManagerApp:
         ).pack(side="left")
         ttk.Button(
             action_button_row,
-            text="Clear",
+            text="Clear employee",
             command=self.clear_settings_employee_field,
         ).pack(side="left", padx=(6, 0))
-        ttk.Label(employee_frame, textvariable=self.employee_status_var).grid(
+        ttk.Label(employee_frame, textvariable=self.employee_status_var, wraplength=340).grid(
             row=2, column=0, columnspan=3, sticky="w", padx=5, pady=(6, 0)
         )
         employee_frame.columnconfigure(1, weight=0)
 
         button_bar = ttk.Frame(container)
-        button_bar.pack(fill="x", pady=(4, 6))
+        button_bar.grid(row=3, column=0, columnspan=2, sticky="ew", pady=8)
 
         ttk.Button(button_bar, text="Save Settings", command=self.save_settings_from_form).pack(side="left", padx=4)
         ttk.Button(button_bar, text="Reload", command=self.load_settings_form).pack(side="left", padx=4)
@@ -1094,9 +1282,12 @@ class PasswordManagerApp:
         ttk.Label(button_bar, textvariable=self.settings_status_var).pack(side="right", padx=4)
 
         preview_frame = ttk.LabelFrame(container, text="Preview", padding=10)
-        preview_frame.pack(fill="x")
+        preview_frame.grid(row=1, column=1, sticky="ew")
         self.settings_preview_var = tk.StringVar(value="")
-        ttk.Entry(preview_frame, textvariable=self.settings_preview_var, width=70, state="readonly").pack(fill="x", padx=4, pady=4)
+        ttk.Entry(preview_frame, textvariable=self.settings_preview_var, width=32, state="readonly").pack(fill="x", padx=4, pady=4)
+        note = ("PUBLIC saves plaintext examples. Never enter real credentials." if self.public else
+                "PRIVATE records stay in the encrypted vault. Generator preferences are stored separately.")
+        ttk.Label(container, text=note, wraplength=340).grid(row=2, column=1, sticky="nw", padx=8)
 
         self.load_settings_form()
         self.refresh_employee_autocomplete_values()
@@ -1156,8 +1347,9 @@ class PasswordManagerApp:
 
         try:
             resolved_name = self.storage.set_employee_active(employee_name, is_active)
-        except ValueError as exc:
-            messagebox.showwarning("Employee Not Found", str(exc))
+            self._saved()
+        except ValueError:
+            messagebox.showwarning("Employee Update Failed", "Check the employee name and active data file.")
             self.clear_settings_employee_field()
             return
         except Exception as exc:
@@ -1194,7 +1386,8 @@ class PasswordManagerApp:
 
     def load_settings_form(self):
         """Load persisted generator settings into the Settings tab form."""
-        settings = password_generator.get_password_settings()
+        settings = self._settings()
+        self.settings_vars["theme"].set(settings.get("theme", "clam"))
         self.settings_vars["format"].set(settings["format"])
         self.settings_vars["word_count"].set(str(settings["word_count"]))
         self.settings_vars["numbers_count"].set(str(settings["numbers_count"]))
@@ -1242,8 +1435,13 @@ class PasswordManagerApp:
             messagebox.showerror("Invalid Settings", "Scrambled letters must be greater than 0.")
             return
 
+        theme = self.settings_vars["theme"].get()
+        if theme not in self.style.theme_names():
+            messagebox.showerror("Unavailable Theme", "Choose an installed Tk theme.")
+            return
+        payload["theme"] = theme
         try:
-            saved = password_generator.update_password_settings(payload)
+            saved = password_generator.update_password_settings(payload, public=self.public)
         except ValueError:
             if payload["high_security_mode"]:
                 details = (
@@ -1271,15 +1469,17 @@ class PasswordManagerApp:
             )
             return
 
-        self.settings_status_var.set("Settings saved")
+        self.style.theme_use(theme)
+        self._saved()
         self.load_settings_form()
+        self.settings_status_var.set("Settings saved")
         self.refresh_reminder_tab()
         messagebox.showinfo("Settings Saved", f"Generator format set to: {saved['format']}")
 
     def generate_settings_preview(self):
         """Generate a one-click preview using current stored settings."""
         try:
-            preview = password_generator.generate_password()
+            preview = self._generate_password()
         except (ValueError, FileNotFoundError):
             messagebox.showwarning("Generator Settings", GENERATOR_GUIDANCE)
             return
@@ -1563,6 +1763,14 @@ class StorageManager:
         """Persist the local vault with authenticated encryption and atomic replacement."""
         self._validate_json_payload(payload)
         save_encrypted_file(self.json_store_path, payload, self.master_password)
+
+    def active_counts(self):
+        data = self._load_json()
+        active = self._employee_activity_map_from_data(data)
+        return {
+            key: sum(active.get(self._normalize_employee_name(row["employee_name"]), True) for row in data[key])
+            for key in CATEGORY_LABELS
+        }
 
     def fetch_records(self, category_key, search_filters=None):
         """Fetch records by category, optionally filtered by supported text fields."""
@@ -2598,6 +2806,60 @@ class StorageManager:
         return os.path.splitext(file_path)[1].lower()
 
 
+class PublicStorage(StorageManager):
+    """Reuse record validation and CRUD, never private initialization or transfers."""
+
+    def __init__(self):
+        folder = os.path.join(BASE_DIR, "data")
+        self.seed_path = os.path.join(folder, "password_manager_public.json")
+        self.vault_path = os.path.join(folder, "password_manager_public.local.json")
+        self.use_database = False
+        self._load_json()
+
+    @property
+    def json_store_path(self):
+        return self.vault_path if os.path.lexists(self.vault_path) else self.seed_path
+
+    @classmethod
+    def _validate_demo(cls, data):
+        cls._validate_json_payload(data)
+        if data.get("demo") is not True:
+            raise ValueError("Expected fictional examples.")
+        for key in CATEGORY_LABELS:
+            for row in data[key]:
+                for field in ("created_at", "updated_at"):
+                    value = row.get(field)
+                    if not isinstance(value, str) or datetime.fromisoformat(value).tzinfo is not None:
+                        raise ValueError("Invalid demo timestamp.")
+                for value in row.values():
+                    if isinstance(value, str):
+                        value.encode("utf-8")
+                        if "\x00" in value:
+                            raise ValueError("Invalid demo text.")
+
+    def _load_json(self):
+        path = self.json_store_path
+        if os.path.islink(path) or os.stat(path).st_nlink != 1:
+            raise ValueError("Linked examples are not supported.")
+        with open(path, encoding="utf-8") as file:
+            data = json.load(file)
+        self._validate_demo(data)
+        return data
+
+    def _save_json(self, payload):
+        self._validate_demo(payload)
+        password_generator.save_json_file(self.vault_path, payload)
+
+    @staticmethod
+    def _blocked(*args, **kwargs):
+        raise PermissionError("Transfers are disabled for PUBLIC examples.")
+
+    import_records_from_file = import_all_records_from_file = _blocked
+    export_records_to_file = export_all_records_to_file = _blocked
+    export_template_to_file = export_all_template_to_file = _blocked
+    restore_missing_vault_from_full_backup = _blocked
+
+
 def main():
     """Unlock the local vault, then launch the password manager desktop application."""
     from cryptography.exceptions import InvalidTag
@@ -2702,8 +2964,16 @@ def main():
                 )
             root.destroy()
             return
-    _ = app
-    if restored_password is not None:
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError, tk.TclError):
+            messagebox.showerror(
+                "Startup Failed", "Check the vault, private settings and installed Tk theme before retrying.",
+                parent=root,
+            )
+            root.destroy()
+            return
+    restored = restored_password is not None
+    master_password = restored_password = confirmation = None
+    if restored:
         messagebox.showinfo("Restore Complete", "The full encrypted backup was restored."
                             "Verify the records and create a new backup.", parent=root)
     vault_dir = os.path.dirname(vault_path)

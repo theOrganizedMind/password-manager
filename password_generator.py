@@ -3,6 +3,7 @@ import string
 import json
 import os
 import math
+import tempfile
 from json import JSONDecodeError
 
 try:
@@ -12,9 +13,9 @@ except ImportError:
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PRIVATE_CONFIG_PATH = os.path.join(BASE_DIR, "json_files", "private_config.json")
-PUBLIC_CONFIG_PATH = os.path.join(BASE_DIR, "public_config.json")
+PUBLIC_CONFIG_PATH = os.path.join(BASE_DIR, "data", "public_config.json")
 DEFAULT_PRIVATE_WORD_LIST_PATH = os.path.join(BASE_DIR, "json_files", "word_list.json")
-DEFAULT_PUBLIC_WORD_LIST_PATH = os.path.join(BASE_DIR, "word_list.json")
+DEFAULT_PUBLIC_WORD_LIST_PATH = os.path.join(BASE_DIR, "data", "word_list.json")
 DEFAULT_PASSWORD_SETTINGS = {
     "format": "scrambled",
     "word_count": 2,
@@ -54,26 +55,36 @@ def _load_json_file(path):
         return None
 
 
-def _save_json_file(path, payload):
-    """Persist JSON payload to disk, creating parent directories when needed."""
+def save_json_file(path, payload):
+    """Replace local settings or fictional data only after a complete write."""
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as file:
-        json.dump(payload, file, indent=2)
+    file = tempfile.NamedTemporaryFile(
+        mode="w", dir=parent, encoding="utf-8", delete=False, suffix=".tmp"
+    )
+    try:
+        with file:
+            json.dump(payload, file, indent=2, allow_nan=False)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(file.name, path)
+    finally:
+        if os.path.exists(file.name):
+            os.unlink(file.name)
 
 
-def _get_preferred_config_for_settings():
-    """Return config payload/path pair, preferring private config over public."""
-    private_config = _load_json_file(PRIVATE_CONFIG_PATH)
-    if isinstance(private_config, dict):
-        return private_config, PRIVATE_CONFIG_PATH
-
-    public_config = _load_json_file(PUBLIC_CONFIG_PATH)
-    if isinstance(public_config, dict):
-        return public_config, PUBLIC_CONFIG_PATH
-
-    return {}, PRIVATE_CONFIG_PATH
+def _settings_config(public):
+    path = PUBLIC_CONFIG_PATH if public else PRIVATE_CONFIG_PATH
+    if not os.path.lexists(path):
+        return {}, path
+    if os.path.islink(path) or os.stat(path).st_nlink != 1:
+        raise ValueError("Linked settings files are not supported.")
+    with open(path, encoding="utf-8") as file:
+        config = json.load(file)
+    if not isinstance(config, dict) or not isinstance(config.get("password_settings", {}), dict):
+        raise ValueError("Invalid settings file.")
+    return config, path
 
 
 def _coerce_positive_int(value, default_value):
@@ -135,17 +146,19 @@ def _resolve_word_list_path():
     if os.path.exists(DEFAULT_PUBLIC_WORD_LIST_PATH):
         return DEFAULT_PUBLIC_WORD_LIST_PATH
 
-    raise FileNotFoundError("Public word list file not found. Expected word_list.json.")
+    raise FileNotFoundError("Public word list file not found. Expected data/word_list.json.")
 
 
-def load_word_list():
+def load_word_list(*, public=False):
     """Load and validate word list entries used by word-based password formats.
 
     Raises:
         ValueError: If the resolved file does not contain a valid list of words.
         FileNotFoundError: If no usable word list source can be resolved.
     """
-    path = _resolve_word_list_path()
+    path = DEFAULT_PUBLIC_WORD_LIST_PATH if public else _resolve_word_list_path()
+    if public and (os.path.islink(path) or os.stat(path).st_nlink != 1):
+        raise ValueError("Linked demo word lists are not supported.")
     payload = _load_json_file(path)
 
     if not isinstance(payload, list):
@@ -157,14 +170,15 @@ def load_word_list():
     return words
 
 
-def get_password_settings():
+def get_password_settings(*, public=False):
     """Return normalized password settings merged with built-in defaults."""
-    config_payload, _config_path = _get_preferred_config_for_settings()
+    config_payload, _config_path = _settings_config(public)
     raw_settings = {}
     if isinstance(config_payload.get("password_settings"), dict):
         raw_settings = config_payload["password_settings"]
 
     settings = dict(DEFAULT_PASSWORD_SETTINGS)
+    settings["theme"] = raw_settings.get("theme", "clam")
     selected_format = str(raw_settings.get("format", settings["format"]))
     settings["format"] = (
         selected_format if selected_format in SUPPORTED_FORMATS else DEFAULT_PASSWORD_SETTINGS["format"]
@@ -253,7 +267,7 @@ def _validate_generator_settings(settings, words=None):
         )
 
 
-def update_password_settings(new_settings):
+def update_password_settings(new_settings, *, public=False):
     """Validate and save password settings to the preferred config file.
 
     Args:
@@ -268,7 +282,7 @@ def update_password_settings(new_settings):
     if not isinstance(new_settings, dict):
         raise ValueError("Settings payload must be a dictionary.")
 
-    merged = dict(get_password_settings())
+    merged = dict(get_password_settings(public=public))
     merged.update(new_settings)
 
     selected_format = str(merged.get("format", DEFAULT_PASSWORD_SETTINGS["format"]))
@@ -287,14 +301,14 @@ def update_password_settings(new_settings):
     if merged["reminder_days"] not in SUPPORTED_REMINDER_DAYS:
         raise ValueError("Reminder setting must be 30, 60, 90, or off.")
 
-    words = load_word_list() if selected_format != "scrambled" else None
+    words = None
+    if selected_format != "scrambled":
+        words = load_word_list(public=True) if public else load_word_list()
     _validate_generator_settings(merged, words)
 
-    config_payload, config_path = _get_preferred_config_for_settings()
-    if not isinstance(config_payload, dict):
-        config_payload = {}
+    config_payload, config_path = _settings_config(public)
     config_payload["password_settings"] = merged
-    _save_json_file(config_path, config_payload)
+    save_json_file(config_path, config_payload)
     return merged
 
 
@@ -360,7 +374,7 @@ def _generate_scrambled(settings):
     secrets.SystemRandom().shuffle(characters)
     return "".join(characters)
 
-def generate_password():
+def generate_password(*, public=False):
     """
     Generate a random password using persisted generator settings.
 
@@ -372,8 +386,10 @@ def generate_password():
     Returns:
         str: The generated password.
     """
-    settings = get_password_settings()
-    words = load_word_list() if settings["format"] != "scrambled" else None
+    settings = get_password_settings(public=public)
+    words = None
+    if settings["format"] != "scrambled":
+        words = load_word_list(public=True) if public else load_word_list()
     _validate_generator_settings(settings, words)
 
     if settings["format"] == "word_symbol_word_numbers":
@@ -397,5 +413,8 @@ def generate_and_copy_password():
 
 
 if __name__ == "__main__":
-    generated_password = generate_and_copy_password()
+    try:
+        generated_password = generate_and_copy_password()
+    except (OSError, ValueError, OverflowError, RecursionError, RuntimeError):
+        raise SystemExit("Generation failed. Check settings, the word list and clipboard support.") from None
     print(f"Generated password of length {len(generated_password)} was copied to clipboard.")

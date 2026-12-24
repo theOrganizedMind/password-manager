@@ -9,6 +9,7 @@ The app's fixed logging path may still append operation-only entries in this che
 from contextlib import contextmanager
 import hashlib
 import os
+import shutil
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
@@ -91,6 +92,66 @@ def _add_through_form(app, category, employee, account, username, secret):
     rows = app.storage.fetch_records(category)
     assert any(row["username"] == username and row["account_password"] == secret for row in rows)
     assert len(tab["tree"].get_children()) == len(rows)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows headed Tk and vault locks required")
+def test_public_round_trip(tmp_path, monkeypatch, tk_root):
+    profile = tmp_path / "profile-a"
+    data = profile / "data"
+    data.mkdir(parents=True)
+    seed = data / "password_manager_public.json"
+    private_config = profile / "json_files" / "private_config.json"
+    monkeypatch.setattr(pm.password_generator, "PRIVATE_CONFIG_PATH", str(private_config))
+    monkeypatch.setattr(pm.password_generator, "PUBLIC_CONFIG_PATH", str(data / "public_config.json"))
+    monkeypatch.setattr(pm.messagebox, "showinfo", lambda *args: None)
+    errors = []
+    monkeypatch.setattr(pm.messagebox, "showerror", lambda *args: errors.append(args))
+    monkeypatch.setattr(pm.messagebox, "askyesno", lambda *args, **kwargs: False)
+    with _headed_app(monkeypatch, tk_root, profile, SOURCE_MASTER) as app:
+        _add_through_form(app, CATEGORY, "Private Fixture", "Private Marker", "private", SOURCE_SECRET)
+        vault = app.storage.vault_path
+        original = _sha256(vault)
+        app.notebook.select(app.tab_password_book)
+        old = app.tabs[CATEGORY]
+        old["password_var"].set(SOURCE_SECRET)
+        app.switch_mode()
+        assert app.notebook.index("current") == 1
+        monkeypatch.setattr(pm.messagebox, "askyesno", lambda *args, **kwargs: True)
+        app.switch_mode()
+        assert errors.pop()[0] == "Switch Failed"
+        assert not app.public and old["password_var"].get() == SOURCE_SECRET
+        shutil.copyfile(Path(pm.__file__).parent / "data" / seed.name, seed)
+        seed_hash = _sha256(seed)
+        app.switch_mode()
+        tk_root.update()
+        assert app.public and app.notebook.index("current") == 0
+        assert not old["tree"].winfo_exists()
+        assert old["password_var"].get() == ""
+        assert app.tabs[CATEGORY]["password_var"].get() == ""
+        assert all(tab["tree"].get_children() for tab in app.tabs.values())
+        assert app.counts[CATEGORY].get() == "2"
+        assert app.status.get() == "PUBLIC | Ready"
+        theme = next(name for name in app.style.theme_names() if name != app.style.theme_use())
+        app.settings_vars["theme"].set(theme)
+        app.save_settings_from_form()
+        assert app.style.theme_use() == theme
+        _add_through_form(app, CATEGORY, "Demo Fixture", "Demo Marker", "demo", "demo-only")
+        assert _sha256(vault) == original and _sha256(seed) == seed_hash
+        assert not private_config.exists()
+        with pytest.raises(PermissionError):
+            app.storage.import_all_records_from_file(vault)
+        monkeypatch.setattr(pm.simpledialog, "askstring", lambda *args, **kwargs: DESTINATION_MASTER)
+        app.switch_mode()
+        assert errors.pop()[0] == "Switch Failed" and app.public
+        monkeypatch.setattr(pm.simpledialog, "askstring", lambda *args, **kwargs: SOURCE_MASTER)
+        app.switch_mode()
+        assert not app.public and app.style.theme_use() == "clam"
+        assert [r["username"] for r in app.storage.fetch_records(CATEGORY)] == ["private"]
+        app.switch_mode()
+        assert app.public and app.style.theme_use() == theme
+        assert app.counts[CATEGORY].get() == "3"
+        assert all(r["username"] != "private" for r in app.storage.fetch_records(CATEGORY))
+        assert not errors
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows headed Tk and vault locks required")

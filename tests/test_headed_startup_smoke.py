@@ -125,7 +125,12 @@ def _assert_responsive_app(root, loops):
     assert root.state() == "normal"
     notebooks = [widget for widget in _widgets(root) if isinstance(widget, ttk.Notebook)]
     assert len(notebooks) == 1
-    assert len(notebooks[0].tabs()) == 6
+    notebook = notebooks[0]
+    assert [notebook.tab(tab, "text") for tab in notebook.tabs()] == [
+        "Dashboard", "Password Book", "Mobile Devices", "Computers", "Admin", "Reminders", "Settings"
+    ]
+    assert notebook.index("current") == 0
+    assert root.title() == "Password Manager - PRIVATE"
     assert sum(isinstance(widget, ttk.Treeview) for widget in _widgets(root)) == 5
 
     clear_buttons = [
